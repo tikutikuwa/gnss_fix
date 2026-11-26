@@ -20,7 +20,9 @@ def launch_node(context):
         parameters.append(str(path))
 
     overrides = {}
-    for name, convert in (('port', str), ('baud', int), ('frame_id', str)):
+    for name, convert in (
+        ('port', str), ('baud', int), ('frame_id', str), ('velocity_frame_id', str)
+    ):
         value = LaunchConfiguration(name).perform(context)
         if value:
             overrides[name] = convert(value)
@@ -47,5 +49,8 @@ def generate_launch_description():
         DeclareLaunchArgument('port', default_value='', description='Receiver device path.'),
         DeclareLaunchArgument('baud', default_value='', description='Serial baud rate.'),
         DeclareLaunchArgument('frame_id', default_value='', description='GNSS antenna frame.'),
+        DeclareLaunchArgument(
+            'velocity_frame_id', default_value='', description='Local ENU velocity frame.',
+        ),
         OpaqueFunction(function=launch_node),
     ])

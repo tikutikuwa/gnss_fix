@@ -20,12 +20,15 @@
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "diagnostic_msgs/msg/diagnostic_status.hpp"
 #include "diagnostic_updater/diagnostic_updater.hpp"
+#include "geometry_msgs/msg/vector3_stamped.hpp"
 #include "nmea.hpp"
 #include "rcl_interfaces/msg/parameter_descriptor.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "sensor_msgs/msg/time_reference.hpp"
 #include "ubx.hpp"
 
 namespace gnss_fix
@@ -107,9 +110,8 @@ int wait_for_events(pollfd * descriptors, nfds_t count, int timeout_ms)
 /// @brief Write the receiver configuration request to the open serial port.
 /// @return True when all request bytes were written. Receiver acceptance is determined
 /// by the subsequent navigation output.
-bool enable_usb_navigation_messages(int fd, bool disable_uart1_nmea)
+bool write_configuration(int fd, const std::vector<uint8_t> & configuration)
 {
-  const auto configuration = usb_navigation_configuration(disable_uart1_nmea);
   std::size_t sent = 0;
   while (sent < configuration.size()) {
     const auto count = ::write(fd, configuration.data() + sent, configuration.size() - sent);
@@ -130,6 +132,15 @@ struct RoutedPosition
   Position position;
   bool clas_used = false;
   bool matching_nav_sig = false;
+  NavigationMetadata metadata{};
+};
+
+/// @brief Most recent correction input report and its receipt times.
+struct CorrectionObservation
+{
+  CorrectionInput input;
+  SteadyClock::time_point received;
+  int64_t stamp_ros_ns;
 };
 
 /// @brief Decode interleaved UBX and NMEA data for one serial connection.
@@ -139,8 +150,9 @@ class NavigationStream
 {
 public:
   /// @param requested_ubx Whether to initially wait for a UBX epoch after receiving GGA.
-  explicit NavigationStream(bool requested_ubx)
-  : wait_for_epoch_(requested_ubx)
+  /// @param clock ROS clock used for the local receipt time of complete messages.
+  NavigationStream(bool requested_ubx, rclcpp::Clock::SharedPtr clock)
+  : clock_(std::move(clock)), wait_for_epoch_(requested_ubx)
   {
     sentence_.reserve(max_sentence_length);
   }
@@ -179,6 +191,12 @@ public:
   /// @brief Last valid NAV-SIG reception on this connection, measured by the steady clock.
   SteadyClock::time_point last_nav_sig() const {return last_nav_sig_;}
 
+  /// @brief Latest RXM-COR observation on this connection, if available.
+  const std::optional<CorrectionObservation> & correction_input() const
+  {
+    return correction_input_;
+  }
+
   /// @brief Give the serial poll loop the time remaining before the GGA fallback.
   /// @return Timeout in milliseconds. Returns -1 to wait indefinitely when no GGA is pending.
   int poll_timeout_ms() const
@@ -208,6 +226,7 @@ public:
 private:
   std::optional<RoutedPosition> process_gga(Position position)
   {
+    position.message.header.stamp = clock_->now();
     if (!wait_for_epoch_) {
       nmea_forwarded_ = true;
       return RoutedPosition{std::move(position)};
@@ -227,12 +246,26 @@ private:
 
   std::optional<RoutedPosition> process_ubx(const UbxMessage & message)
   {
+    if (message.group == 0x02 && message.id == 0x34) {  // RXM-COR
+      if (auto input = parse_correction_input(message.payload)) {
+        correction_input_ = CorrectionObservation{
+          *input, SteadyClock::now(), clock_->now().nanoseconds()
+        };
+      }
+      return std::nullopt;
+    }
     if (message.group != 0x01) {
       return std::nullopt;
     }
     switch (message.id) {
       case 0x07:  // NAV-PVT
         pvt_ = parse_pvt(message.payload);
+        if (pvt_) {
+          pvt_->position.message.header.stamp = clock_->now();
+        }
+        break;
+      case 0x36:  // NAV-COV
+        covariance_ = parse_covariance(message.payload);
         break;
       case 0x43:  // NAV-SIG
         signals_ = parse_signals(message.payload);
@@ -261,11 +294,17 @@ private:
       wait_for_epoch_ = true;
       if (!nmea_forwarded_) {
         const bool have_signals = signals_ && signals_->tow == tow;
+        auto & fix = pvt_->position.message;
         if (have_signals) {
-          pvt_->position.message.status.service = signals_->service;
+          fix.status.service = signals_->service;
+        }
+        if (covariance_ && covariance_->tow == tow && std::isfinite(fix.altitude)) {
+          fix.position_covariance = covariance_->position_enu;
+          fix.position_covariance_type = NavSatFix::COVARIANCE_TYPE_KNOWN;
         }
         result = RoutedPosition{
-          std::move(pvt_->position), have_signals && signals_->clas_used, have_signals
+          std::move(pvt_->position), have_signals && signals_->clas_used, have_signals,
+          std::move(pvt_->metadata)
         };
       }
     } else if (gga_ && !nmea_forwarded_) {
@@ -275,17 +314,21 @@ private:
     nmea_forwarded_ = false;
     gga_.reset();
     pvt_.reset();
+    covariance_.reset();
     signals_.reset();
     return result;
   }
 
+  rclcpp::Clock::SharedPtr clock_;
   UbxStream ubx_;
   std::string sentence_;
   std::optional<Position> gga_;
   SteadyClock::time_point gga_deadline_{};
   std::optional<NavigationPosition> pvt_;
+  std::optional<NavigationCovariance> covariance_;
   std::optional<NavigationSignals> signals_;
   SteadyClock::time_point last_nav_sig_{};
+  std::optional<CorrectionObservation> correction_input_;
   bool wait_for_epoch_;
   bool nmea_forwarded_ = false;
 };
@@ -298,6 +341,7 @@ struct ReceiverStatus
   SteadyClock::time_point last_input{};
   SteadyClock::time_point last_position{};
   SteadyClock::time_point last_nav_sig{};
+  std::optional<CorrectionObservation> correction_input;
   uint64_t position_count = 0;
   int64_t position_stamp_ns = 0;
   const char * fix_mode = "unknown";
@@ -318,6 +362,34 @@ const char * fix_mode(const RoutedPosition & result)
   return status == NavSatStatus::STATUS_GBAS_FIX ? "rtk_float" : "gnss";
 }
 
+const char * correction_protocol(uint8_t protocol)
+{
+  switch (protocol) {
+    case 1:
+      return "rtcm3";
+    case 2:
+      return "spartn";
+    case 29:
+      return "spartn_l_band";
+    case 30:
+      return "qzss_l6";
+    default:
+      return "unknown";
+  }
+}
+
+const char * correction_usage(uint8_t use_status)
+{
+  switch (use_status) {
+    case 1:
+      return "not_used";
+    case 2:
+      return "used";
+    default:
+      return "unknown";
+  }
+}
+
 double age_seconds(SteadyClock::time_point now, SteadyClock::time_point last)
 {
   if (last == SteadyClock::time_point{}) {
@@ -334,12 +406,15 @@ double age_seconds(SteadyClock::time_point now, SteadyClock::time_point last)
 /// - `gnss/fix` carries RTK FIXED samples without confirmed CLAS use.
 /// - `gnss/clas` carries RTK FIXED samples with confirmed CLAS use in the same epoch.
 /// `gnss/best` also carries every sample with a valid position.
+/// `gnss/velocity` carries valid 3D velocity in local ENU, and `gnss/time_reference`
+/// pairs valid receiver UTC with the local receipt time.
 ///
 /// Read-only startup parameters are `port` (receiver device), `baud` (serial baud rate,
 /// 115200 by default), `frame_id` (antenna frame, default `gps_link`),
 /// `configure_ubx_usb` (request UBX output in receiver RAM, default true), and
 /// `disable_uart1_nmea` (suppress UART1 NMEA as part of that request, default false).
 /// `diagnostics_timeout` sets the stale threshold in seconds, with a default of 2.0.
+/// `velocity_frame_id` names the ENU velocity frame, with a default of `gnss_enu`.
 class GnssFixNode : public rclcpp::Node
 {
 public:
@@ -354,6 +429,8 @@ public:
     port_ = declare_parameter<std::string>("port", default_port, read_only);
     baud_ = declare_parameter<std::int64_t>("baud", 115200, read_only);
     frame_id_ = declare_parameter<std::string>("frame_id", "gps_link", read_only);
+    velocity_frame_id_ = declare_parameter<std::string>(
+      "velocity_frame_id", "gnss_enu", read_only);
     configure_ubx_usb_ = declare_parameter<bool>("configure_ubx_usb", true, read_only);
     read_only.description =
       "Disable receiver UART1 NMEA output in RAM when configuring UBX over USB";
@@ -368,6 +445,8 @@ public:
     fixed_ = create_publisher<NavSatFix>("gnss/fix", 10);
     clas_ = create_publisher<NavSatFix>("gnss/clas", 10);
     best_ = create_publisher<NavSatFix>("gnss/best", 10);
+    velocity_ = create_publisher<geometry_msgs::msg::Vector3Stamped>("gnss/velocity", 10);
+    time_reference_ = create_publisher<sensor_msgs::msg::TimeReference>("gnss/time_reference", 10);
     diagnostics_.setHardwareID(port_);
     diagnostics_.add(std::string(get_fully_qualified_name()) + "/receiver", this,
       &GnssFixNode::diagnose);
@@ -395,11 +474,7 @@ private:
         const FileDescriptor serial(
           ::open(port_.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC), "Open serial port");
         configure_serial(serial.get(), static_cast<unsigned int>(baud_));
-        const bool requested_ubx = configure_ubx_usb_ &&
-          enable_usb_navigation_messages(serial.get(), disable_uart1_nmea_);
-        if (configure_ubx_usb_ && !requested_ubx) {
-          RCLCPP_WARN(get_logger(), "Could not request UBX navigation messages on %s", port_.c_str());
-        }
+        const bool requested_ubx = configure_ubx_usb_ && configure_usb(serial.get());
         set_connection(true);
         RCLCPP_INFO(get_logger(), "Reading GNSS from %s", port_.c_str());
         read_serial(serial.get(), requested_ubx);
@@ -420,12 +495,26 @@ private:
     }
   }
 
-  /// @brief Stamp a decoded position and publish it according to its RTK and CLAS state.
+  bool configure_usb(int fd)
+  {
+    if (!write_configuration(fd, usb_navigation_configuration(disable_uart1_nmea_))) {
+      RCLCPP_WARN(get_logger(), "Could not request UBX navigation messages on %s", port_.c_str());
+      return false;
+    }
+    // Firmware that does not know an optional message will reject only that write.
+    if (!write_configuration(fd, usb_covariance_configuration())) {
+      RCLCPP_WARN(get_logger(), "Could not request UBX-NAV-COV on %s", port_.c_str());
+    }
+    if (!write_configuration(fd, usb_correction_configuration())) {
+      RCLCPP_WARN(get_logger(), "Could not request UBX-RXM-COR on %s", port_.c_str());
+    }
+    return true;
+  }
+
+  /// @brief Publish position and available metadata using the position's local receipt stamp.
   void publish(RoutedPosition & result)
   {
     auto & message = result.position.message;
-    const auto stamp = now();
-    message.header.stamp = stamp;
     message.header.frame_id = frame_id_;
     if (!result.position.rtk_fixed) {
       gnss_->publish(message);
@@ -438,11 +527,27 @@ private:
     if (valid_position) {
       best_->publish(message);
     }
+    if (result.metadata.velocity_enu) {
+      geometry_msgs::msg::Vector3Stamped velocity;
+      velocity.header.stamp = message.header.stamp;
+      velocity.header.frame_id = velocity_frame_id_;
+      velocity.vector.x = (*result.metadata.velocity_enu)[0];
+      velocity.vector.y = (*result.metadata.velocity_enu)[1];
+      velocity.vector.z = (*result.metadata.velocity_enu)[2];
+      velocity_->publish(velocity);
+    }
+    if (result.metadata.utc_ns) {
+      sensor_msgs::msg::TimeReference reference;
+      reference.header.stamp = message.header.stamp;
+      reference.time_ref = rclcpp::Time(*result.metadata.utc_ns, RCL_SYSTEM_TIME);
+      reference.source = "u-blox NAV-PVT UTC";
+      time_reference_->publish(reference);
+    }
 
     const auto arrival = SteadyClock::now();
     const std::lock_guard<std::mutex> lock(receiver_mutex_);
     receiver_.last_position = arrival;
-    receiver_.position_stamp_ns = stamp.nanoseconds();
+    receiver_.position_stamp_ns = rclcpp::Time(message.header.stamp).nanoseconds();
     ++receiver_.position_count;
     receiver_.fix_mode = fix_mode(result);
     receiver_.valid_position = valid_position;
@@ -492,6 +597,19 @@ private:
     status.add("matching_nav_sig", snapshot.matching_nav_sig);
     status.add("clas_used", snapshot.clas_used);
     status.add("serial_error", snapshot.error);
+    const auto & correction = snapshot.correction_input;
+    const double correction_age = correction ? age_seconds(sample_time, correction->received) : -1.0;
+    status.add("correction_input_age_s", correction_age);
+    status.add("correction_input_recent",
+      correction_age >= 0.0 && correction_age <= diagnostics_timeout_);
+    status.add("correction_input_stamp_ros_ns", correction ?
+      std::to_string(correction->stamp_ros_ns) : "unavailable");
+    status.add("correction_input_protocol", correction ?
+      correction_protocol(correction->input.protocol) : "unavailable");
+    status.add("correction_input_usage", correction ?
+      correction_usage(correction->input.use_status) : "unavailable");
+    status.add("correction_input_error_status", correction ?
+      std::to_string(correction->input.error_status) : "unavailable");
 
     if (!snapshot.connected) {
       if (snapshot.error.empty()) {
@@ -519,7 +637,7 @@ private:
   {
     pollfd events[] = {{stop_event_.get(), POLLIN, 0}, {fd, POLLIN, 0}};
     std::array<uint8_t, 4096> data;
-    NavigationStream stream(requested_ubx);
+    NavigationStream stream(requested_ubx, get_clock());
 
     for (;;) {
       if (auto fallback = stream.expire_gga()) {
@@ -554,6 +672,7 @@ private:
       const std::lock_guard<std::mutex> lock(receiver_mutex_);
       receiver_.last_input = input_time;
       receiver_.last_nav_sig = stream.last_nav_sig();
+      receiver_.correction_input = stream.correction_input();
     }
   }
 
@@ -561,6 +680,7 @@ private:
   std::string port_;
   std::int64_t baud_;
   std::string frame_id_;
+  std::string velocity_frame_id_;
   bool configure_ubx_usb_;
   bool disable_uart1_nmea_;
   double diagnostics_timeout_;
@@ -568,6 +688,8 @@ private:
   rclcpp::Publisher<NavSatFix>::SharedPtr fixed_;
   rclcpp::Publisher<NavSatFix>::SharedPtr clas_;
   rclcpp::Publisher<NavSatFix>::SharedPtr best_;
+  rclcpp::Publisher<geometry_msgs::msg::Vector3Stamped>::SharedPtr velocity_;
+  rclcpp::Publisher<sensor_msgs::msg::TimeReference>::SharedPtr time_reference_;
   std::mutex receiver_mutex_;
   ReceiverStatus receiver_;
   SteadyClock::time_point rate_sample_time_ = SteadyClock::now();

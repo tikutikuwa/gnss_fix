@@ -47,11 +47,19 @@ private:
   std::size_t length_ = 0;
 };
 
+/// @brief Timing and velocity from a single NAV-PVT solution.
+struct NavigationMetadata
+{
+  std::optional<int64_t> utc_ns;
+  std::optional<std::array<double, 3>> velocity_enu;
+};
+
 /// @brief NAV-PVT position and its GPS time of week in milliseconds.
 struct NavigationPosition
 {
   uint32_t tow;
   Position position;
+  NavigationMetadata metadata;
 };
 
 /// @brief NAV-SIG correction and constellation data for one navigation epoch.
@@ -64,6 +72,21 @@ struct NavigationSignals
   uint16_t service = 0;
 };
 
+/// @brief A valid position covariance matrix in row-major ENU order.
+struct NavigationCovariance
+{
+  uint32_t tow;
+  std::array<double, 9> position_enu;
+};
+
+/// @brief Raw receiver status for one differential correction input message.
+struct CorrectionInput
+{
+  uint8_t protocol;
+  uint8_t error_status;
+  uint8_t use_status;
+};
+
 /// @brief Decode UBX-NAV-PVT, including the carrier-phase ambiguity state.
 /// @param payload Bytes of a checksum-validated NAV-PVT payload.
 /// @return Position and epoch, including a no-fix result when indicated by the receiver.
@@ -74,6 +97,11 @@ std::optional<NavigationPosition> parse_pvt(std::string_view payload);
 /// @return Correction and constellation data for the epoch, or std::nullopt for an
 /// unsupported payload version or inconsistent record count.
 std::optional<NavigationSignals> parse_signals(std::string_view payload);
+/// @brief Convert a valid UBX-NAV-COV position matrix from NED to ENU.
+/// @return Covariance and epoch, or std::nullopt for an invalid matrix or payload.
+std::optional<NavigationCovariance> parse_covariance(std::string_view payload);
+/// @brief Decode the protocol, error, and usage fields of a UBX-RXM-COR message.
+std::optional<CorrectionInput> parse_correction_input(std::string_view payload);
 /// @brief Decode the epoch identifier from UBX-NAV-EOE.
 /// @param payload Bytes of a checksum-validated NAV-EOE payload.
 /// @return GPS time of week in milliseconds, or std::nullopt for an unexpected size.
@@ -83,6 +111,10 @@ std::optional<uint32_t> parse_end_of_epoch(std::string_view payload);
 /// buffers on receivers with a congested UART1.
 /// @return A complete wire frame that requests NAV-PVT, NAV-SIG, and NAV-EOE every epoch.
 std::vector<uint8_t> usb_navigation_configuration(bool disable_uart1_nmea);
+/// @brief Request NAV-COV over USB in a separate RAM write for firmware compatibility.
+std::vector<uint8_t> usb_covariance_configuration();
+/// @brief Request RXM-COR over USB in a separate RAM write for firmware compatibility.
+std::vector<uint8_t> usb_correction_configuration();
 
 }  // namespace gnss_fix
 
