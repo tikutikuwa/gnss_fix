@@ -18,6 +18,40 @@ colcon build --packages-select gnss_fix --cmake-args -DCMAKE_BUILD_TYPE=Release
 source install/local_setup.bash
 ```
 
+## 受信機の事前設定（u-center）
+
+測位周期、UART、CLASの補正経路はu-centerで設定します。電源再投入後も使う設定は、
+各受信機が対応する保存レイヤーに保存し、再起動後に値を確認します。
+Flashは対応機種で利用でき、BBRの保持にはバックアップ電源が必要です。
+[ZED-F9Pの設定レイヤー](https://content.u-blox.com/sites/default/files/documents/u-blox-F9-HPG-1.51_InterfaceDescription_UBXDOC-963802114-13124.pdf)
+
+1. **ZED-F9Pの測位周期を設定する。** 5 Hzの例は `CFG-RATE-MEAS=200`（ms）、
+   `CFG-RATE-NAV=1` です。ROS 2ノードは受信機の測位周期に従って配信します。
+2. **CLASを使う場合はNEO-D9Cの補正出力を設定する。** CLAS用のQZSS L6Dを選び、
+   ZED-F9Pに接続するポートで `UBX-RXM-QZSSL6` の出力を有効にします。
+3. **ZED-F9Pの補正入力を設定する。** NEO-D9Cを実際に接続したポートのUBX入力を
+   有効にします。UARTで直結する場合は両側のボーレートを揃えます。
+   ZED-F9PのUSB側は、ROS 2起動時の設定を受け取れるよう
+   `CFG-USBINPROT-UBX` を有効にします。
+
+[NEO-D9C統合マニュアル](https://content.u-blox.com/sites/default/files/NEO-D9C_IntegrationManual_UBX-21031631.pdf) ·
+[ZED-F9P統合マニュアル](https://content.u-blox.com/sites/default/files/ZED-F9P_IntegrationManual_UBX-18010802.pdf)
+
+設定後にu-centerを閉じてROS 2ノードを起動します。既定の
+`configure_ubx_usb: true` では、ノードがZED-F9PのUSBのUBX出力と下記の
+メッセージをRAM上で有効にします。
+
+| USB出力 | 用途 |
+| --- | --- |
+| `UBX-NAV-PVT`、`UBX-NAV-EOE` | 位置・速度・UTCの取得と、測位周期の区切り |
+| `UBX-NAV-SIG` | その測位周期でのCLAS補正の適用確認 |
+| `UBX-NAV-COV` | 位置共分散 |
+| `UBX-RXM-COR` | 補正入力の診断 |
+
+USB出力もu-centerで一元管理する場合は、USBのUBX出力と表の各メッセージを
+事前に設定し、ROS 2のパラメータYAMLで `configure_ubx_usb: false` を指定します。
+NMEAへのフォールバックも使う場合は、USBのNMEA出力と `GGA` を有効にしておきます。
+
 ## USB接続と起動
 
 simpleRTK2Bの **POWER + GPS** USB端子を使います。シリアルポートは
