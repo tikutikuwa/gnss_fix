@@ -1,0 +1,5 @@
+/**:
+  ros__parameters:
+    configure_ubx_usb: true
+    # Select this profile when UART1 NMEA output can be disabled.
+    disable_uart1_nmea: true
