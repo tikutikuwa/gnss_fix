@@ -131,8 +131,12 @@ ros2 topic echo /diagnostics --once
 - 位置は `/gnss/best` を購読します。測位周期が一致する有効な
   `UBX-NAV-COV` があれば、受信機の位置共分散をNEDからENUへ変換して格納します。
   3D測位で共分散が取得できない場合は、NAV-PVTの水平・垂直精度が得られれば
-  対角の概算値を `COVARIANCE_TYPE_APPROXIMATED` として出します。GGAのみの場合や
-  精度が不明な場合は `COVARIANCE_TYPE_UNKNOWN` です。
+  対角の概算値を `COVARIANCE_TYPE_APPROXIMATED` として出します。
+- GGAのみで有効な測位と正の有限なHDOPが得られた場合も、ENUの対角共分散を
+  `COVARIANCE_TYPE_APPROXIMATED` として出します。東・北の標準偏差は
+  `max(1.0, HDOP × 5.0)` m、上方向の標準偏差はその2倍と仮定し、
+  各標準偏差の二乗を共分散の対角に入れます。未測位やHDOPを使えないGGAでは
+  `COVARIANCE_TYPE_UNKNOWN` です。
 - `/gnss/velocity` の `x`、`y`、`z` は東、北、上の順です。アンテナの速度なので、
   車体フレームへ統合する場合は向きとアンテナ取付位置を下流側で扱います。
 - NTPを使わない環境を想定しています。測位と速度の `header.stamp` は、

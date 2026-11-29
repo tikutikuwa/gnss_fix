@@ -69,12 +69,12 @@ def eoe(tow):
     return ubx(1, 0x61, struct.pack('<I', tow))
 
 
-def gga(quality):
+def gga(quality, hdop=b'0.8'):
     if quality == 0:
         body = b'GNGGA,120000.00,,,,,0,00,99.99,,,,,,'
     else:
-        body = (b'GPGGA,120000.00,3456.78,S,12345.60,W,%d,10,0.8,50.0,M,-20.0,M,,'
-                % quality)
+        body = (b'GPGGA,120000.00,3456.78,S,12345.60,W,%d,10,%s,50.0,M,-20.0,M,,'
+                % (quality, hdop))
     checksum = 0
     for byte in body:
         checksum ^= byte
@@ -256,11 +256,24 @@ def test_serial_routing_and_diagnostics(tmp_path, monkeypatch):
         assert not references and not velocities
 
         sample = expect(gga(1), 'gnss', single, NavSatStatus.SERVICE_GPS)
-        assert sample.position_covariance_type == NavSatFix.COVARIANCE_TYPE_UNKNOWN
+        assert sample.position_covariance_type == NavSatFix.COVARIANCE_TYPE_APPROXIMATED
+        assert list(sample.position_covariance) == pytest.approx([
+            16.0, 0.0, 0.0, 0.0, 16.0, 0.0, 0.0, 0.0, 64.0
+        ])
         assert not references and not velocities
-        expect(gga(5), 'gnss', fixed)
-        expect(gga(4), 'gnss/fix', fixed)
-        expect(gga(0), 'gnss', no_fix)
+        sample = expect(gga(5, b'1.6'), 'gnss', fixed)
+        assert sample.position_covariance_type == NavSatFix.COVARIANCE_TYPE_APPROXIMATED
+        assert list(sample.position_covariance)[::4] == pytest.approx([64.0, 64.0, 256.0])
+        sample = expect(gga(4, b'0.1'), 'gnss/fix', fixed)
+        assert sample.position_covariance_type == NavSatFix.COVARIANCE_TYPE_APPROXIMATED
+        assert list(sample.position_covariance)[::4] == pytest.approx([1.0, 1.0, 4.0])
+        for hdop in (b'', b'invalid', b'0', b'-1', b'nan', b'inf', b'1e200'):
+            sample = expect(gga(1, hdop), 'gnss', single)
+            assert sample.position_covariance_type == NavSatFix.COVARIANCE_TYPE_UNKNOWN
+            assert list(sample.position_covariance) == [0.0] * 9
+        sample = expect(gga(0), 'gnss', no_fix)
+        assert sample.position_covariance_type == NavSatFix.COVARIANCE_TYPE_UNKNOWN
+        assert list(sample.position_covariance) == [0.0] * 9
         assert wait_for(lambda: diagnostic_matches(DiagnosticStatus.STALE), 3.0)
 
         next_master, next_slave = pty.openpty()

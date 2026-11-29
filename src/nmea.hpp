@@ -16,6 +16,7 @@ namespace gnss_fix
 /// usable fix. Returns std::nullopt for other sentence types or invalid input.
 /// @details GGA quality 4 indicates RTK FIXED. Altitude is the sum of the stated
 /// mean-sea-level altitude and geoid separation, in metres, when both are available.
+/// Valid fixes with a positive, finite HDOP include approximated ENU covariance.
 std::optional<Position> parse_gga(std::string_view sentence);
 
 }  // namespace gnss_fix

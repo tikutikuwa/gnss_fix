@@ -1,5 +1,6 @@
 #include "nmea.hpp"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cmath>
@@ -15,6 +16,9 @@ using sensor_msgs::msg::NavSatFix;
 using sensor_msgs::msg::NavSatStatus;
 
 constexpr double unknown = std::numeric_limits<double>::quiet_NaN();
+constexpr double gga_error_scale_m = 5.0;
+constexpr double gga_min_horizontal_stddev_m = 1.0;
+constexpr double gga_vertical_stddev_ratio = 2.0;
 
 template<typename T>
 bool parse_number(std::string_view field, T & value)
@@ -174,6 +178,22 @@ std::optional<Position> parse_gga(std::string_view sentence)
     const double ellipsoid_height = altitude_msl + geoid_separation;
     if (std::isfinite(ellipsoid_height)) {
       fix.altitude = ellipsoid_height;
+    }
+  }
+
+  double hdop = 0.0;
+  if (parse_number(fields[7], hdop) && std::isfinite(hdop) && hdop > 0.0) {
+    const double horizontal_stddev =
+      std::max(gga_min_horizontal_stddev_m, hdop * gga_error_scale_m);
+    const double horizontal_variance = horizontal_stddev * horizontal_stddev;
+    // GGA has no VDOP. Use a larger uncertainty for the vertical axis.
+    const double vertical_stddev = gga_vertical_stddev_ratio * horizontal_stddev;
+    const double vertical_variance = vertical_stddev * vertical_stddev;
+    if (std::isfinite(vertical_variance)) {
+      fix.position_covariance[0] = horizontal_variance;
+      fix.position_covariance[4] = horizontal_variance;
+      fix.position_covariance[8] = vertical_variance;
+      fix.position_covariance_type = NavSatFix::COVARIANCE_TYPE_APPROXIMATED;
     }
   }
   return position;
