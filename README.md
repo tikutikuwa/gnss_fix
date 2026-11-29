@@ -126,6 +126,22 @@ ros2 topic echo /diagnostics --once
 | `disable_uart1_nmea` | `false` | USBのUBX設定時にUART1のNMEA出力も無効にする |
 | `diagnostics_timeout` | `2.0` | シリアルまたは測位情報が途絶えたとみなす秒数 |
 
+## 屋外でのCLAS検証と記録
+
+空が開けた場所で、`bag_output` に新しいディレクトリを指定して起動します。
+測位状態ごとの位置、`gnss/best`、速度、UTC、`/diagnostics` が同じMCAPに記録されます。
+
+```bash
+bag="$HOME/ros2_ws/clas_logs/clas_$(date +%Y%m%d_%H%M%S)"
+ros2 launch gnss_fix gnss_fix.launch.py bag_output:="$bag"
+```
+
+録画中は別の端末で `ros2 topic echo /diagnostics` を実行できます。
+`correction_input_protocol=qzss_l6` と `correction_input_recent=True` で補正の到着を、
+`fix_mode=clas_fixed`、`matching_nav_sig=True`、`clas_used=True` でCLAS FIXを確認します。
+終了するときは起動した端末で Ctrl+C を押し、記録が閉じてから
+`ros2 bag info "$bag"` で `/gnss/clas` と `/diagnostics` のメッセージ件数を確認します。
+
 ## 自己位置推定への入力
 
 - 位置は `/gnss/best` を購読します。測位周期が一致する有効な
